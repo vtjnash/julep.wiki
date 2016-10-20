@@ -1,12 +1,12 @@
-# Primary issue:
+# Primary issue
 The behavior of `ccall` depends on the ability of codegen to recurse back into Julia code. This makes it's actual behavior slightly unpredictable. It also means the static compilation semantics are subtly and unpredictably different from the JIT compiled semantics. This in turn severely limits the ability of the generic function cache logic to coalesce calls, as it doesn't know if this might affect the meaning of a ccall.
 
-# Summary of solution:
+# Summary of solution
 Remove the special handling of `ccall` in the parser. Make the special-case lowering code more similar to other macro-expansion. Remove the `Intrinsics.ccall` function. Introduce a new `Expr(:foreigncall)` to represent the primitive foreign function invocation.
 
 Later, add new features to `Expr(:foreigncall)` that the old structure couldn't easily represent, including: integrated handling of `llvmcall` functions and arbitrary function and argument attributes.
 
-# Goals:
+# Goals
 - Perfectly statically compilable (use declarative syntax rather than runtime discovery)
 - Ability to split declaration and usage sites
 - Zero Intrinsic functions
@@ -28,12 +28,12 @@ Later, add new features to `Expr(:foreigncall)` that the old structure couldn't 
   - Don't permit uncomputable dependencies on the static parameters of the function
 - Permit dependencies on the static parameters of the enclosing function that resolve to simple UnionAll bounds and don't impact the ABI of the type (all pointers are equivalent, but other values may not be handled identically across all ABIs).
 
-# Non-goals:
+# Non-goals
 - Supporting va_args more (left as an exercise for future PR)
 - Supporting changing the library name/path during load time (some thoughts for doing this was to make the library search function and DL_LOAD_PATH either be a special type or accept a thunk, like `ifunc`)
 - Dropping support for & argument syntax
 
-# Implementation details:
+# Implementation details
 - Remove special parsing rules for ccall (and thus removes `Expr(:ccall)`), fixes #18687
 - Make `Expr(:call, :ccall)` special in lowering (effectively, reserving `ccall` as a macro name)
 - Use `Expr(:foreigncall)` to represent the lowered ffi call (instead of expanding to `Expr(:call, Core.Intrinsics.ccall)`
@@ -42,11 +42,11 @@ Later, add new features to `Expr(:foreigncall)` that the old structure couldn't 
   - Eliminates the call back into the runtime from inside codegen (yay!)
   - Makes its semantics independent of runtime values (so that its behavior is statically compilable)
 
-In this scheme, a call of the form `ccall(to, :attrs, return_type, arg_types, [&]args...)` would effectively lower to:
+In this scheme, a call of the form `ccall(to, :attrs, return_type, arg_types, args...)` would effectively lower to:
 ```julia
 roots = cconvert.(arg_types, args)
 args = unsafe_convert.(arg_types, roots)
-Expr(:foreigncall, to, $return_type, $arg_types, [&]args..., Expr(:meta, :attrs, ...))
+Expr(:foreigncall, to, $return_type, $arg_types, zip(args, roots)..., Expr(:meta, :attrs, ...))
 ```
 
 Additionally, static parameters from the containing function can be used in the `arg_types` and `return_type`, provided that they don't impact the layout of the type (as seen by the C ABI).
@@ -62,3 +62,28 @@ const library = "libraryname"
 @extern jlname = name(ArgumentType,)::ReturnType in library # ccall to "name" from `Module.jlname`
 @extern jlname = (ArgumentType,)::ReturnType # ccall-by-pointer
 ```
+
+# Attributes
+Arbitrary attributes would be handled via syntactic symbols specified before the return type. A tuple of symbols would be interpreted to be specifying the attributes for the arguments, indexed by position.
+```julia
+ccall((:name, "library"),
+  (:attr_for_function, :attr_for_return_value,
+   (:attr_for_arg1, (:attr_for_arg2, :another_attr_for_arg2), (#=no attribute for arg 3=#), :arg4_attribute)))
+  ReturnType,
+  (ArgType1, ArgType2, ArgType3, ArgType4, ArgType5),
+  arg1,
+  arg2,
+  arg3,
+  arg4,
+  arg5)
+```
+
+For attributes that take integer or string arguments, those value(s) should appear immediately after it in the list. For example, `__attribute__((aligned (4)))` would be expressed as `..., :aligned, 4, ...`.
+
+If interpolation is desired, that must be done manually via `@eval`:
+```julia
+const attrs = (:(:fastcall), :(:pure), #=(:arg_attrs, :if_we_had_arguments)=#)
+@eval myfun() = ccall((:myfun, "mylib"), $(attrs...), Void, ())
+```
+
+No validation on attributes will be performed by the frontend, but would simply move them all into an `Expr(:meta)` argument appended to the end of the `Expr(:foreigncall)` argument list. The lowering for `ccall` may choose to do some validation and call `emit_error` or directly print a warning for invalid or unhandled attributes.
