@@ -31,7 +31,7 @@ Later, add new features to `Expr(:foreigncall)` that the old structure couldn't 
 # Non-goals
 - Supporting va_args more (left as an exercise for future PR)
 - Supporting changing the library name/path during load time (some thoughts for doing this was to make the library search function and DL_LOAD_PATH either be a special type or accept a thunk, like `ifunc`)
-- Dropping support for & argument syntax
+- Preserving support for & argument syntax (although it is not actually changed here)
 
 # Implementation details
 - Remove special parsing rules for ccall (and thus removes `Expr(:ccall)`), fixes #18687
