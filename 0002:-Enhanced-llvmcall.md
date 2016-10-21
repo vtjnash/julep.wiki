@@ -15,13 +15,18 @@ The previous Julep introduced `llvmcall` as a way of emitting direct calls to ll
 
 See [Julep 0001](https://github.com/vtjnash/julep/wiki/0001:-Enhanced-static-compilation-and-C-interface).
 
-# Design Option 1 (preferred)
+# Design
 
 The basic idea is to introduce a new API for working with LLVM objects from the Julia level. Note that this structure hides the runtime-dependent pointers behind a stable index so that this value can be serialized and hashed easily (and it can be immutable), and looked up quickly. This also allows deleting the source bitcode. It depends on a Julia module being the unit of incremental compilation, but that is already true and I don't expect that to change.
 
 ```julia
 baremodule LLVM
 using Base
+"""
+    LLVM.Module
+
+Represents a handle to a LLVM Module.
+"""
 immutable Module
     owner::Core.Module # each module holds its own bitcode-to-pointer table
     index::UInt # pointer into the owner module bitcode table
@@ -29,10 +34,34 @@ immutable Module
     let no_constructor end
 end
 
+"""
+    LLVM.eval(bitcode)::Module
+
+Creates a handle to a *new* copy of an LLVM Module,
+added to the bitcode table for `current_module()`,
+and compiled into the current process.
+
+All of the globals defined in this module are required to have normal (not weak) linkage.
+Any name defined therein that conflicts with an existing name will be privately altered
+to avoid conflicting definitions from overwriting each other in the compiler.
+"""
 function eval(bitcode::Vector{UInt8}) end
 
-macro Module_str(asm::String) end
+"""
+    LLVM.Module""::Module
 
+Declares a new LLVM Module, and returns a handle to it.
+"""
+macro Module_str(asm::String)
+    return eval(asm)
+end
+
+"""
+    LLVM.Function(::LLVM.Module, name::String)
+
+Represents a handle to a Function inside a LLVM Module.
+It is retrieved from the module by using the `name` as the key.
+"""
 immutable Function
     definition::Module
     name::String
@@ -43,29 +72,80 @@ end
 end
 ```
 
-# Design Option 2 (for comparison)
+Extern declared functions would be looked up in the C global name space
+(ignoring any functions added by our JIT).
+And defining functions would not add anything to the global name space.
+Instead, any name collisions would result in the creation of a new, locally unique name.
 
-The basic idea of option 2 is to define that a `Module` is uniquely identified by its bitcode representation. This gives us uniquing of bitcode "for free". The downside is that this could merge bitcode (and thus the global values in them), even if they were intended to be unique. The upside is that it is perhaps less confusing to handle `@generated` llvmcall Modules. The basic interface is the same, only the fields (and serialization characteristics) are different:
+# Support for `@generated` llvmcall
+
+Additionally, there is the need to provide support for `@generated` functions to generate bitcode.
+The basic `LLVM.eval` may not be called from an `@generated` function, since it is not pure.
+This means `@generated` functions require a more complicated primitive than the typical case described above.
+
+That primitive is `LLVM.link`, and is a slightly altered form of `LLVM.eval`:
+it requires that every global either specify weak linkage or the `unnamed_addr` attribute.
 
 ```julia
 baremodule LLVM
-using Base
-immutable Module
-    bitcode::Vector{UInt8}
-    hash::UInt128 # used to help with faster lookup
-    let no_constructor end
-end
+"""
+    link(bitcode)::Module
 
-function eval(bitcode::Vector{UInt8}) end
+Compiles `bitcode` and links it to the currently running C runtime.
+This means it is effectively equivalent to the following pseudo-code:
+    run(bitcode | `llvm-as - -o - -fmt=obj` | `ld - -o bitcode -undefined dynamic_lookup`)
+    dlopen("bitcode")
+Although, in this form, it also permits LTO in the current process.
 
-macro Module_str(asm::String) end
+Like `eval`, it will return a `Module` handle.
+However, the handle will not necessarily be unique.
+Nor will it be valid to embed the handle into the AST of a generated function,
+Nor will all of the contents of the bitcode necessarily be turned into object code;
+instead an existing symbol with the same name would be substituted in the place of a symbol declared with weak linkage
+(even if it had different contents, per the normal rules for the system linker).
+And an unnamed_addr global may also be merged with any other global with equivalent content
+(even if it had a different name).
 
-immutable Function
-    definition::Module
-    name::String
-end
+However, where this comes in useful, is that it *is* valid to embed a call to this function into the AST of a function,
+such as the code returned from a generated function,
+and it is reasonable to expect that the result will be constant-folded during compilation and precompiled into the module.
+
+For example, we could describe an atomic load of an arbitrary unknown type as:
+
+    @generated atomic_load{T}(x::Ptr{T})
+        SIZE = sizeof(T)
+        bitcode = generate_load(SIZE)::Vector{UInt8}
+        # bitcode contains a function: "define i$SIZE @load(i$SIZE* nocapture) unnamed_addr"
+        return quote
+            M = LLVM.link($bitcode)
+            F = LLVM.Function(M, "load")
+            return ccall(F, :llvmcall, $T, (Ptr{$T},), x)
+        end
+    end
+
+Or we could define it as:
+
+    @generated atomic_load{T}(x::Ptr{T})
+        bitcocde = generate_load(SIZE)::Vector{UInt8})
+        fname = "load$SIZE"
+        # bitcode contains a function: "define linkonce_odr i$SIZE @$fname(i$SIZE* nocapture)"
+        LLVM.link(bitcode)
+        return quote
+            return ccall($fname, :llvmcall, $T, (Ptr{$T},), x)
+        end
+    end
+
+The first formulation is generally preferred, as it does not require the function name to be globally, universally unique.
+Although the second formulation may be required in cases where you don't have strong control over the emission
+of the LLVM module (such as integration with a foreign code generator which handles it's own uniquing).
+
+Of course, avoiding `@generated` LLVM code entirely (and using `LLVM.eval`, or even `ccall` or `Core.Intrinsics`)
+is even more strongly preferred, as it can be tricky to get right, is less efficient, and can be harder to debug any issues.
+"""
+function link(bitcode::Vector{UInt8}) end
 end
 ```
+
 
 # Example Usage:
 
@@ -100,6 +180,13 @@ end
 ```
 
 # Edit history
+
 10/20/16 vtjnash: replaced `LLVM.@Module_str(bitcode)` with `LLVM.eval(bitcode)`
+
+10/21/16 vtjnash:
+- added `LLVM.link(bitcode)`, along with a section on using it to handle the `@generated` function case
+- removed API Option 2
+- expanded documentation of the LLVM module functions
+- added note of restrictions on linkage types to `LLVM.eval`
 
 # Comments
