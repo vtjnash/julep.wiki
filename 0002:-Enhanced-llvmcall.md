@@ -20,7 +20,8 @@ See [Julep 0001](https://github.com/vtjnash/julep/wiki/0001:-Enhanced-static-com
 The basic idea is to introduce a new API for working with LLVM objects from the Julia level. Note that this structure hides the runtime-dependent pointers behind a stable index so that this value can be serialized and hashed easily (and it can be immutable), and looked up quickly. This also allows deleting the source bitcode. It depends on a Julia module being the unit of incremental compilation, but that is already true and I don't expect that to change.
 
 ```julia
-module LLVM
+baremodule LLVM
+using Base
 immutable Module
     owner::Core.Module # each module holds its own bitcode-to-pointer table
     index::UInt # pointer into the owner module bitcode table
@@ -28,7 +29,7 @@ immutable Module
     let no_constructor end
 end
 
-macro Module_str(bitcode::Vector{UInt8}) end
+function eval(bitcode::Vector{UInt8}) end
 
 macro Module_str(asm::String) end
 
@@ -47,14 +48,15 @@ end
 The basic idea of option 2 is to define that a `Module` is uniquely identified by its bitcode representation. This gives us uniquing of bitcode "for free". The downside is that this could merge bitcode (and thus the global values in them), even if they were intended to be unique. The upside is that it is perhaps less confusing to handle `@generated` llvmcall Modules. The basic interface is the same, only the fields (and serialization characteristics) are different:
 
 ```julia
-module LLVM
+baremodule LLVM
+using Base
 immutable Module
     bitcode::Vector{UInt8}
     hash::UInt128 # used to help with faster lookup
     let no_constructor end
 end
 
-macro Module_str(bitcode::Vector{UInt8}) end
+function eval(bitcode::Vector{UInt8}) end
 
 macro Module_str(asm::String) end
 
@@ -96,3 +98,8 @@ function mycall()
     return ccall(fptr, :llvmcall, Int32, ()) == 0
 end
 ```
+
+# Edit history
+10/20/16 vtjnash: replaced `LLVM.@Module_str(bitcode)` with `LLVM.eval(bitcode)`
+
+# Comments
