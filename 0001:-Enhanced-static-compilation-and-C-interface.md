@@ -53,7 +53,7 @@ Additionally, static parameters from the containing function can be used in the 
 For example, ``f{T}(x::T) = ccall(:valid, Ptr{T}, (Ptr{T},), x)`` is valid, since ``Ptr`` is always a word-size bitstype.
 But, ``g{T}(x::T) = ccall(:notvalid, T, (T,), x)`` is not valid, since the type layout of ``T`` is not known statically.
 
-Packages could provide alternative macros to configure the behavior in other ways, if desired. For example, we might imaging the creation of a `@extern` macro which converts extern declarations of C functions and wraps them in the appropriate callable type.
+Packages could provide alternative macros to configure the behavior in other ways, if desired. For example, we might imagine the creation of a `@extern` macro which converts extern declarations of C functions and wraps them in the appropriate callable type.
 ```julia
 const library = "libraryname"
 @extern name(ArgumentType,)::ReturnType in library # ccall to ("name", "libraryname")
@@ -61,6 +61,15 @@ const library = "libraryname"
 @extern name{T}(ArgumentType{T},)::ReturnType{T} in "libraryname" # ccall with a type parameter
 @extern jlname = name(ArgumentType,)::ReturnType in library # ccall to "name" from `Module.jlname`
 @extern jlname = (ArgumentType,)::ReturnType # ccall-by-pointer
+```
+
+Or we might use a `ccall` macro that just arranges the syntax more clearly:
+```julia
+const library = "libraryname"
+ret = @ccall name(ArgumentType,)::ReturnType in library # ccall to ("name", "libraryname")
+ret = @ccall name(ArgumentType,)::ReturnType in library, pure, stdcall # ccall with some attributes
+ret = @ccall name(ArgumentType{T},)::ReturnType{T} in "libraryname" # ccall with a type parameter
+ret = @ccall $julia_ptr(ArgumentType,)::ReturnType # ccall-by-pointer to julia_ptr::Ptr{Cvoid}
 ```
 
 # Attributes
@@ -87,3 +96,8 @@ const attrs = (:(:fastcall), :(:pure), #=(:arg_attrs, :if_we_had_arguments)=#)
 ```
 
 No validation on attributes will be performed by the frontend, but would simply move them all into an `Expr(:meta)` argument appended to the end of the `Expr(:foreigncall)` argument list. The lowering for `ccall` may choose to do some validation and call `emit_error` or directly print a warning for invalid or unhandled attributes.
+
+# Changes
+
+2/8/18 vtjnash: added example `@ccall` syntax proposal demonstration
+
