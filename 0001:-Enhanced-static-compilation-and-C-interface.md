@@ -66,10 +66,10 @@ const library = "libraryname"
 Or we might use a `ccall` macro that just arranges the syntax more clearly:
 ```julia
 const library = "libraryname"
-ret = @ccall name(ArgumentType,)::ReturnType in library # ccall to ("name", "libraryname")
-ret = @ccall name(ArgumentType,)::ReturnType in library, pure, stdcall # ccall with some attributes
-ret = @ccall name(ArgumentType{T},)::ReturnType{T} in "libraryname" # ccall with a type parameter
-ret = @ccall $julia_ptr(ArgumentType,)::ReturnType # ccall-by-pointer to julia_ptr::Ptr{Cvoid}
+ret = @ccall name(a::ArgumentType,)::ReturnType in library # ccall to ("name", "libraryname")
+ret = @ccall name(a::ArgumentType,)::ReturnType in library, pure, stdcall # ccall with some attributes
+ret = @ccall name(a::ArgumentType{T},)::ReturnType{T} in "libraryname" # ccall with a type parameter
+ret = @ccall $julia_ptr(a::ArgumentType,)::ReturnType # ccall-by-pointer to julia_ptr::Ptr{Cvoid}
 ```
 
 # Attributes
