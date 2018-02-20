@@ -1,14 +1,14 @@
 # Primary issue
 The way `cfunction` is defined requires that we have a compiler available at runtime to emit the calling-convention translator. Since calling-conventions in C are fixed (no dispatch), it not clear how much this functionality is used in practice. This Julep is a corollary to [0001: static-ccall](https://github.com/vtjnash/julep/wiki/0001:-Enhanced-static-compilation-and-C-interface)). Secondly, `cfunction` doesn't handle closures (non-singleton functions), which is somewhat surprising for a runtime construct, and has led to further limits in its actual usage.
 
-For example, let’s use `qsort_r` to demonstrate how we might currently use cfunction for a relatively advanced example:
+For example, let’s use the posix function `qsort_r` to demonstrate how we might _currently_ use cfunction for a relatively advanced example:
 ```julia
 function sort!(a::Array{T}, cmp::C) where {T, C}
     if isbits(T)
         compar_bits(cmp, a, b)::Cint = cmp(a, b)
         c = cfunction(compar_bits, Cint, Tuple{Ref{C}, Ref{T}, Ref{T}})
         width = sizeof(T)
-    elseif is_pointer_array(a) # = Base.datatype_pointerfree(Base.RefValue{T})
+    elseif is_pointer_array(a) # = !Base.datatype_pointerfree(Base.RefValue{T})
         compar_ptr(cmp, a, b)::Cint = cmp(a::T, b::T)
         c = cfunction(compar_ptr, Cint, Tuple{Ref{C}, Ref{Any}, Ref{Any}})
         width = sizeof(Ptr{T})
