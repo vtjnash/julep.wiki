@@ -25,11 +25,11 @@ end
 Remove the `jl_function_ptr` function and the `cfunction` call. Replace with a `@cfunction` macro with similar syntax.
 In the example above, this is just a small change to the syntax of the call:
 ```julia
-    cmp = @cfunction(qsort_r, Bool, (Ref{C}, Ref{T}, Ref{T}))
+    cmp = @cfunction(compar_bits, Cint, (Ref{C}, Ref{T}, Ref{T}))
 ```
 In most cases, FemtoCleaner.jl should be able to do this transform without difficulty. Although a few cases (Gtk.jl, for example) will require also changing the caller to a macro.
 
-This would expand to: `Expr(:cfunction, $qsort_r, $Bool, $svec(Ref{C}, Ref{T}, Ref{T}), :(:ccall))`. This ensures all necessary information is preserved in the IR for directly emitting the `cfunction` pointer immediately after method definition – no dependence on runtime information which might change later.
+This would expand to: `Expr(:cfunction, $compar_bits, $Cint, $svec(Ref{C}, Ref{T}, Ref{T}), :(:ccall))`. This ensures all necessary information is preserved in the IR for directly emitting the `cfunction` pointer immediately after method definition – no dependence on runtime information which might change later.
 
 Evaluate signature parameters using `ccall` rules:
 
