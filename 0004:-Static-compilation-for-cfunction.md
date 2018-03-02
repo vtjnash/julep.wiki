@@ -29,7 +29,7 @@ In the example above, this is just a small change to the syntax of the call:
 ```
 In most cases, FemtoCleaner.jl should be able to do this transform without difficulty. Although a few cases (Gtk.jl, for example) will require also changing the caller to a macro.
 
-This would expand to: `Expr(:cfunction, $compar_bits, $Cint, $svec(Ref{C}, Ref{T}, Ref{T}), :(:ccall))`. This ensures all necessary information is preserved in the IR for directly emitting the `cfunction` pointer immediately after method definition – no dependence on runtime information which might change later.
+This would expand to: `Expr(:cfunction, $compar_bits, $Cint, $svec(Ref{C}, Ref{T}, Ref{T}), :(:ccall))`. This ensures all necessary information is preserved in the IR for directly emitting the `cfunction` pointer immediately after method definition – except for the static parameters of the function. This guarantees that when the JIT is available (and we're compiling a fully specialized method signature), we will be able to compile a specific copy of this cfunction for the containing function.
 
 Evaluate signature parameters using `ccall` rules:
 
@@ -47,15 +47,17 @@ splices into the AST the result of evaluating:
 Expr(:cfunction, fcn, ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
 ```
 
+For compiling a generic and unspecialized signature, it will need to also to handle emitting trampoline code to permit capturing those values on-the-fly. These trampolines can be stored in the method object in a callsite-specific id-hash table that provides a mapping between method-instance <=> cfunction-fptr-closure. This also avoids the question of garbage collecting them – they aren't – because there won't be many of them.
+
+
 # Goals
-- Perfectly statically compilable (use declarative syntax rather than runtime discovery)
-- Handle
-- No dependency on ccall to a C++ code-generator at runtime
+- Statically compilable (use declarative syntax rather than runtime discovery for c-signature)
+- No dependency on ccall to a C++ code-generator at runtime (except trampoline / nest support)
 - Support all current features
   - Parameterized return and call types for Ptr, Array, Ref
   - Calls happen in new jl_current_world environment
   - Calls can happen on a thread (and in theory, could also init julia)
-  - Can be exposed as aliases (for static compilation)
+  - Can be exposed as aliases in static compilation
 - Add support for attributes (pure, fortran, compiler target)
 - Add support for calling convention on cfunction
 - Don't require the evaluation of arbitrary code to compile the function body
@@ -63,15 +65,22 @@ Expr(:cfunction, fcn, ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
   - Type signature must now be static at definition time
   - Called function must now be a global-bound name (Q: allow local function *definitions*?)
 - Simplify / hide the cfunction internal cache (and related logic) – this should make it easier to add support for attributes
-  - Removing jl_function_ptr from runtime means we won’t need care about performance
+  - Removing jl_function_ptr from runtime means we won’t need to care about performance
   - Removes the special-case in ccall for intercepting the call to `jl_function_ptr`
   - Avoid needing to add logic to inference to infer this ccall
+  - Use a simple id-dict over a MethodInstance instead
+- Avoid wanting to add backedges
+  - But still optimize already generated/running methods to inject an updated handle, without changing the pointer
+  - Always indirect the handle through a PLT+GOT
+  - Track the GOT location, so it can overwrite the pointer later into a new trampoline (if the target method instance changes for the latest world)
 
 # Non-goals
 - Supporting va_args more (left as an exercise for future PR)
+- Avoiding all trampoline usage (avoided for specialized code, but very useful in generic code)
 
 # Supporting details
 
 # Edit history
+3/2/18 vtjnash: Added notes that a trampoline will be needed to handle the general case, and how that'll be handled in caching, gc, etc.
 
 # Comments
