@@ -27,28 +27,17 @@ In the example above, this is just a small change to the syntax of the call:
 ```julia
     cmp = @cfunction(compar_bits, Cint, (Ref{C}, Ref{T}, Ref{T}))
 ```
-In most cases, FemtoCleaner.jl should be able to do this transform without difficulty. Although a few cases (Gtk.jl, for example) will require also changing the caller to a macro.
 
-This would expand to: `Expr(:cfunction, $compar_bits, $Cint, $svec(Ref{C}, Ref{T}, Ref{T}), :(:ccall))`. This ensures all necessary information is preserved in the IR for directly emitting the `cfunction` pointer immediately after method definition – except for the static parameters of the function. This guarantees that when the JIT is available (and we're compiling a fully specialized method signature), we will be able to compile a specific copy of this cfunction for the containing function.
-
-Evaluate signature parameters using `ccall` rules:
-
-  - Eval all arguments in global scope + sparams-env. Same spec as ccall:
-    - Permit dependencies on the static parameters of the enclosing function that resolve to simple UnionAll bounds and don't impact the ABI of the type (all pointers are equivalent, but other values may not be handled identically across all ABIs).
-    - Don't permit uncomputable dependencies on the static parameters of the function
-  - Don't permit dependancies on the later definition of other functions, late binding resolution, etc.
-
-Lowering is very similar to `ccall`. In general:
+To support capturing closure functions also, the name instead will need to be written with a `$` (alternative: the `local` keyword?):
 ```julia
-@cfunction(fcn, ReturnType, (ArgTypes...,), attrs...)
+let closure = Ref(compare_bits)
+    cmp = @cfunction($closure, Cint, (Ref{C}, Ref{T}, Ref{T}))
+    GC.@preserve closure begin
+        use(cmp)
+    end
+end
 ```
-splices into the AST the result of evaluating:
-```julia
-Expr(:cfunction, fcn, ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
-```
-
-For compiling a generic and unspecialized signature, it will need to also to handle emitting trampoline code to permit capturing those values on-the-fly. These trampolines can be stored in the method object in a callsite-specific id-hash table that provides a mapping between method-instance <=> cfunction-fptr-closure. This also avoids the question of garbage collecting them – they aren't – because there won't be many of them.
-
+This formulation will keep the `cmp` function pointer alive for as long as the `closure` ref is alive. The value of the function argument is computed by applying the de-reference operator `[]` when the cfunction is invoked. The result will be rooted, if necessary, so this may safely be used as a mutable container closure. (alternatives: `cconvert` to `Ptr{Cvoid}`, `cconvert` to `Ptr{eltype()}`, require user to specify the full expression to run, other?)
 
 # Goals
 - Statically compilable (use declarative syntax rather than runtime discovery for c-signature)
@@ -78,9 +67,39 @@ For compiling a generic and unspecialized signature, it will need to also to han
 - Supporting va_args more (left as an exercise for future PR)
 - Avoiding all trampoline usage (avoided for specialized code, but very useful in generic code)
 
+# Implementation details
+
+In most cases, FemtoCleaner.jl should be able to do this transform without difficulty. Although a few cases (Gtk.jl, for example) will require also changing the caller to a macro.
+
+This would expand to: `Expr(:cfunction, $compar_bits, $Cint, $svec(Ref{C}, Ref{T}, Ref{T}), :(:ccall))`. This ensures all necessary information is preserved in the IR for directly emitting the `cfunction` pointer immediately after method definition – except for the static parameters of the function. This guarantees that when the JIT is available (and we're compiling a fully specialized method signature), we will be able to compile a specific copy of this cfunction for the containing function.
+
+Evaluate signature parameters using `ccall` rules:
+
+  - Eval all arguments in global scope + sparams-env. Same spec as ccall:
+    - Permit dependencies on the static parameters of the enclosing function that resolve to simple UnionAll bounds and don't impact the ABI of the type (all pointers are equivalent, but other values may not be handled identically across all ABIs).
+    - Don't permit uncomputable dependencies on the static parameters of the function
+  - Don't permit dependancies on the later definition of other functions, late binding resolution, etc.
+
+Lowering is very similar to `ccall`. In general:
+```julia
+@cfunction(fcn, ReturnType, (ArgTypes...,), attrs...)
+```
+splices into the AST the result of evaluating:
+```julia
+Expr(:cfunction, fcn, ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
+```
+
+For compiling a generic and unspecialized signature, it will need to also to handle emitting trampoline code to permit capturing those parameter values on-the-fly. These trampolines can be stored in the method object in a callsite-specific id-hash table that provides a mapping between method-instance <=> cfunction-fptr-closure. This also avoids the question of garbage collecting them – they aren't – because there won't be many of them.
+
+...
+To be added: details of closure capture implementation
+
+
 # Supporting details
 
 # Edit history
 3/2/18 vtjnash: Added notes that a trampoline will be needed to handle the general case, and how that'll be handled in caching, gc, etc.
+
+3/8/18 vtjnash: Added initial sketch of closure support via Ref (for gc) and those trampolines (for late-load / capture).
 
 # Comments
