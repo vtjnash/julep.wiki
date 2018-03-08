@@ -37,7 +37,17 @@ let closure = Ref(compare_bits)
     end
 end
 ```
-This formulation will keep the `cmp` function pointer alive for as long as the `closure` ref is alive. The value of the function argument is computed by applying the de-reference operator `[]` when the cfunction is invoked. The result will be rooted, if necessary, so this may safely be used as a mutable container closure. (alternatives: `cconvert` to `Ptr{Cvoid}`, `cconvert` to `Ptr{eltype()}`, require user to specify the full expression to run, other?)
+This formulation will keep the `cmp` function pointer alive for as long as the `closure` ref is alive. The pointer value for the function argument is computed by applying `unsafe_convert(Ptr{eltype(closure)}, closure)`. ~~The result will be rooted, if necessary, so this may safely be used as a mutable container closure. (alternatives: de-reference operator `[], `cconvert` to `Ptr{Cvoid}`, require user to specify the full expression to run, other?)~~
+
+We could re-write the above example to ignore the `thunk` parameter to `qsort_r` (as an example of using a C API which fails to provide this functionality) thusly:
+```julia
+    let compare_bits = Ref((unused, a, b) -> convert(Cint, cmp(a, b))), c
+        GC.@preserve compare_bits begin
+            c = @cfunction($compare_bits, Cint, Tuple{#=unused=#Ptr{Cvoid}, #=a=#Ref{T}, #=b=#Ref{T}})
+            use(c)
+        end
+    end
+```
 
 # Goals
 - Statically compilable (use declarative syntax rather than runtime discovery for c-signature)
@@ -62,6 +72,8 @@ This formulation will keep the `cmp` function pointer alive for as long as the `
   - But still optimize already generated/running methods to inject an updated handle, without changing the pointer
   - Always indirect the handle through a PLT+GOT
   - Track the GOT location, so it can overwrite the pointer later into a new trampoline (if the target method instance changes for the latest world)
+- Be clear (syntactically) when the input closure argument needs a gc root, but make the common and performance-optimal case be even simpler.
+- Never capture the current world-age in a closure: it is not a first-class value
 
 # Non-goals
 - Supporting va_args more (left as an exercise for future PR)
@@ -69,7 +81,7 @@ This formulation will keep the `cmp` function pointer alive for as long as the `
 
 # Implementation details
 
-In most cases, FemtoCleaner.jl should be able to do this transform without difficulty. Although a few cases (Gtk.jl, for example) will require also changing the caller to a macro.
+In most cases, FemtoCleaner.jl should be able to do this transform without difficulty. Although a few cases (Gtk.jl, for example) will require also changing the caller to a macro, or manually adding/removing a `$` (if FemtoCleaner guesses wrong).
 
 This would expand to: `Expr(:cfunction, $compar_bits, $Cint, $svec(Ref{C}, Ref{T}, Ref{T}), :(:ccall))`. This ensures all necessary information is preserved in the IR for directly emitting the `cfunction` pointer immediately after method definition – except for the static parameters of the function. This guarantees that when the JIT is available (and we're compiling a fully specialized method signature), we will be able to compile a specific copy of this cfunction for the containing function.
 
@@ -78,6 +90,7 @@ Evaluate signature parameters using `ccall` rules:
   - Eval all arguments in global scope + sparams-env. Same spec as ccall:
     - Permit dependencies on the static parameters of the enclosing function that resolve to simple UnionAll bounds and don't impact the ABI of the type (all pointers are equivalent, but other values may not be handled identically across all ABIs).
     - Don't permit uncomputable dependencies on the static parameters of the function
+    - The first argument is not evaluated if marked by a `$` (wrapped in `Expr(:$)`), but will instead be expanded normally in the current scope
   - Don't permit dependancies on the later definition of other functions, late binding resolution, etc.
 
 Lowering is very similar to `ccall`. In general:
@@ -86,13 +99,26 @@ Lowering is very similar to `ccall`. In general:
 ```
 splices into the AST the result of evaluating:
 ```julia
-Expr(:cfunction, fcn, ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
+Expr(:cfunction, QuoteNode(fcn), nothing, ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
+```
+And
+```julia
+@cfunction($fcn, ReturnType, (ArgTypes...,), attrs...)
+```
+splices into the AST the result of evaluating:
+```julia
+:(SSAValue(1) = fcn)
+:(SSAValue(2) = eltype(SSAValue(1))
+:(SSAValue(3) = Ptr{SSAValue(2)})
+:(SSAValue(4) = unsafe_convert(SSAValue(3), SSAValue(1)))
+Expr(:cfunction, :(SSAValue(4)), :(SSAValue(1)), ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
 ```
 
-For compiling a generic and unspecialized signature, it will need to also to handle emitting trampoline code to permit capturing those parameter values on-the-fly. These trampolines can be stored in the method object in a callsite-specific id-hash table that provides a mapping between method-instance <=> cfunction-fptr-closure. This also avoids the question of garbage collecting them – they aren't – because there won't be many of them.
+The emitted code will be deleted (garbage collected) via a finalizer when args[2] is deleted. The front-end will eval args[1] at method-definition time if it is not a SSAValue (and will wrap the result in a QuoteNode). The backend will emit this as a trampoline that loads this parameter from a hidden nest argument.
 
-...
-To be added: details of closure capture implementation
+For compiling a generic and unspecialized signature, it will need to also to handle emitting trampoline code to permit capturing those parameter values on-the-fly. These trampolines can be stored in the method object in a callsite-specific id-hash table that provides a mapping between method-instance <=> cfunction-fptr-closure. This also typically avoids the question of garbage collecting them (for syntax case 1 above) – they aren't – and there also won't be many of them.
+
+The trampoline functions will be stored in a `htable_t` indexed by the pointer. A second mapping of gc-handles to trampolines will also exist to handle garbage collecting them (adding their memory back to the trampoline memory pool) when the finalizer is triggered.
 
 
 # Supporting details
@@ -100,6 +126,6 @@ To be added: details of closure capture implementation
 # Edit history
 3/2/18 vtjnash: Added notes that a trampoline will be needed to handle the general case, and how that'll be handled in caching, gc, etc.
 
-3/8/18 vtjnash: Added initial sketch of closure support via Ref (for gc) and those trampolines (for late-load / capture).
+3/8/18 vtjnash: Added sketch of closure support via Ref (for gc) and trampolines (for late-load / capture).
 
 # Comments
