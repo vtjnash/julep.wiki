@@ -99,7 +99,7 @@ Lowering is very similar to `ccall`. In general:
 ```
 splices into the AST the result of evaluating:
 ```julia
-Expr(:cfunction, QuoteNode(fcn), nothing, ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
+Expr(:cfunction, false, fcn, nothing, ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
 ```
 And
 ```julia
@@ -108,10 +108,8 @@ And
 splices into the AST the result of evaluating:
 ```julia
 :(SSAValue(1) = fcn)
-:(SSAValue(2) = eltype(SSAValue(1))
-:(SSAValue(3) = Ptr{SSAValue(2)})
-:(SSAValue(4) = unsafe_convert(SSAValue(3), SSAValue(1)))
-Expr(:cfunction, :(SSAValue(4)), :(SSAValue(1)), ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
+:(SSAValue(2) = unsafe_convert(Ptr{eltype(SSAValue(1))}, SSAValue(1)))
+Expr(:cfunction, true, :(SSAValue(2)), :(SSAValue(1)), ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
 ```
 
 The emitted code will be deleted (garbage collected) via a finalizer when args[2] is deleted. The front-end will eval args[1] at method-definition time if it is not a SSAValue (and will wrap the result in a QuoteNode). The backend will emit this as a trampoline that loads this parameter from a hidden nest argument.
@@ -127,5 +125,6 @@ The trampoline functions will be stored in a `htable_t` indexed by the pointer. 
 3/2/18 vtjnash: Added notes that a trampoline will be needed to handle the general case, and how that'll be handled in caching, gc, etc.
 
 3/8/18 vtjnash: Added sketch of closure support via Ref (for gc) and trampolines (for late-load / capture).
+3/9/18 vtjnash: Corrections to closure support lowering
 
 # Comments
