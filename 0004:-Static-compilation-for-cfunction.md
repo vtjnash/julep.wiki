@@ -25,26 +25,25 @@ end
 Remove the `jl_function_ptr` function and the `cfunction` call. Replace with a `@cfunction` macro with similar syntax.
 In the example above, this is just a small change to the syntax of the call:
 ```julia
-    cmp = @cfunction(compar_bits, Cint, (Ref{C}, Ref{T}, Ref{T}))
+    cmp = @cfunction(compar_bits, Cint, (Ref{C}, Ref{T}, Ref{T}))::Ptr{Void}
 ```
 
 To support capturing closure functions also, the name instead will need to be written with a `$` (alternative: the `local` keyword?):
 ```julia
-let closure = Ref(compare_bits)
-    cmp = @cfunction($closure, Cint, (Ref{C}, Ref{T}, Ref{T}))
-    GC.@preserve closure begin
-        use(cmp)
+let cmp = @cfunction($compare_bits, Cint, (Ref{C}, Ref{T}, Ref{T}))::Ref{Ptr{Void}}
+    GC.@preserve cmp begin
+        use(cmp[])
     end
 end
 ```
-This formulation will keep the `cmp` function pointer alive for as long as the `closure` ref is alive. The pointer value for the function argument is computed by applying `unsafe_convert(Ptr{eltype(closure)}, closure)`. ~~The result will be rooted, if necessary, so this may safely be used as a mutable container closure. (alternatives: de-reference operator `[], `cconvert` to `Ptr{Cvoid}`, require user to specify the full expression to run, other?)~~
+This formulation will allocate a box for `compare_bits`, and keep it and the function pointer inside `cmp` alive for as long as the `cmp` ref is alive.
 
 We could re-write the above example to ignore the `thunk` parameter to `qsort_r` (as an example of using a C API which fails to provide this functionality) thusly:
 ```julia
-    let compare_bits = Ref((unused, a, b) -> convert(Cint, cmp(a, b))), c
-        GC.@preserve compare_bits begin
-            c = @cfunction($compare_bits, Cint, Tuple{#=unused=#Ptr{Cvoid}, #=a=#Ref{T}, #=b=#Ref{T}})
-            use(c)
+    compare_bits = (unused, a, b) -> convert(Cint, cmp(a, b))
+    let c = @cfunction($compare_bits, Cint, Tuple{Ptr{Cvoid}, Ref{T}, Ref{T}})
+        GC.@preserve c begin
+            use(c[])
         end
     end
 ```
@@ -83,7 +82,7 @@ We could re-write the above example to ignore the `thunk` parameter to `qsort_r`
 
 In most cases, FemtoCleaner.jl should be able to do this transform without difficulty. Although a few cases (Gtk.jl, for example) will require also changing the caller to a macro, or manually adding/removing a `$` (if FemtoCleaner guesses wrong).
 
-This would expand to: `Expr(:cfunction, $compar_bits, $Cint, $svec(Ref{C}, Ref{T}, Ref{T}), :(:ccall))`. This ensures all necessary information is preserved in the IR for directly emitting the `cfunction` pointer immediately after method definition – except for the static parameters of the function. This guarantees that when the JIT is available (and we're compiling a fully specialized method signature), we will be able to compile a specific copy of this cfunction for the containing function.
+This would expand to: `Expr(:cfunction, Ptr{Void}, $compar_bits, $Cint, $svec(Ref{C}, Ref{T}, Ref{T}), :(:ccall))`. This ensures all necessary information is preserved in the IR for directly emitting the `cfunction` pointer immediately after method definition – except for the static parameters of the function. This guarantees that when the JIT is available (and we're compiling a fully specialized method signature), we will be able to compile a specific copy of this cfunction for the containing function.
 
 Evaluate signature parameters using `ccall` rules:
 
@@ -99,7 +98,7 @@ Lowering is very similar to `ccall`. In general:
 ```
 splices into the AST the result of evaluating:
 ```julia
-Expr(:cfunction, false, fcn, nothing, ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
+Expr(:cfunction, Ptr{Void}, QuoteNode(fcn), ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)))
 ```
 And
 ```julia
@@ -107,16 +106,26 @@ And
 ```
 splices into the AST the result of evaluating:
 ```julia
-:(SSAValue(1) = fcn)
-:(SSAValue(2) = unsafe_convert(Ptr{eltype(SSAValue(1))}, SSAValue(1)))
-Expr(:cfunction, true, :(SSAValue(2)), :(SSAValue(1)), ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)
+Expr(:cfunction, CFunction, :(fcn), ReturnType, svec(ArgTypes...), :(:ccall), :(attrs)...)))
 ```
 
-The emitted code will be deleted (garbage collected) via a finalizer when args[2] is deleted. The front-end will eval args[1] at method-definition time if it is not a SSAValue (and will wrap the result in a QuoteNode). The backend will emit this as a trampoline that loads this parameter from a hidden nest argument.
+The first argument gives the return type. It must either be `Ptr{Void}`, or the type of a struct with the correct number and type of fields (currently `Ptr{Void}, Any, Ptr{Void}, Ptr{Void}`). Only the first field is directly applicable, and gives the handle. In most usages, this will be implicitly converted to `Ptr{Cvoid}` during a ccall.
 
-For compiling a generic and unspecialized signature, it will need to also to handle emitting trampoline code to permit capturing those parameter values on-the-fly. These trampolines can be stored in the method object in a callsite-specific id-hash table that provides a mapping between method-instance <=> cfunction-fptr-closure. This also typically avoids the question of garbage collecting them (for syntax case 1 above) – they aren't – and there also won't be many of them.
+The second argument evaluates to the function handle. If the first argument is `Ptr{Void}`, it'll be evaluated at method-definition time, otherwise, it'll be expected to be a runtime value.
 
-The trampoline functions will be stored in a `htable_t` indexed by the pointer. A second mapping of gc-handles to trampolines will also exist to handle garbage collecting them (adding their memory back to the trampoline memory pool) when the finalizer is triggered.
+The third argument is evaluated at method-definition time to be the return type.
+
+The fourth argument is evaluated at method-definition time to be the list of argument types.
+
+The fifth argument gives the calling convention.
+
+The remaining arguments will give any additional attributes (when implemented).
+
+The backend will emit a trampoline to load the extra parameter from the hidden nest argument, if needed. This trampoline will not be deleted (garbage collected via a finalizer) until the return value is deleted. The Julia handle `fcn` will also be gc-protected. If `fcn` is a constant value however (as in syntax case 1), no trampoline will be emitted and the result (and `fcn`) will never be garbage collected.
+
+For compiling a generic and unspecialized signature, it will need to also handle emitting trampoline code to permit capturing those parameter values on-the-fly. These trampolines can be stored in a callsite-specific id-hash table that provides a mapping between method-instance <=> cfunction-fptr-closure. This also typically avoids the question of garbage collecting them (for syntax case 1 above) – they aren't – and there also won't be many of them.
+
+The trampoline functions will be stored in a `htable_t` indexed by the Julia handle `fcn`. A second mapping of these Julia handles back to their trampoline(s) will also exist to handle garbage collecting them (adding their memory back to the trampoline memory pool) when the finalizer is triggered.
 
 
 # Supporting details
@@ -125,6 +134,9 @@ The trampoline functions will be stored in a `htable_t` indexed by the pointer. 
 3/2/18 vtjnash: Added notes that a trampoline will be needed to handle the general case, and how that'll be handled in caching, gc, etc.
 
 3/8/18 vtjnash: Added sketch of closure support via Ref (for gc) and trampolines (for late-load / capture).
+
 3/9/18 vtjnash: Corrections to closure support lowering
+
+3/13/18 vtjnash: Redesign closure support based on implementation learning. Need to try to ensure that allocations happen in the correct place with the right types, and that lifetimes are associated properly with user intent.
 
 # Comments
